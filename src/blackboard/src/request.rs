@@ -1,85 +1,26 @@
 //! Reads HTTP/1.x requests from any buffered byte stream.
 
-use std::fmt;
 use std::io::{self, BufRead, Read};
 
 use crate::response::Status;
 
-/// Largest request line plus headers accepted, in bytes.
-pub const MAX_HEAD_BYTES: usize = 16 * 1024;
-/// Largest body accepted, in bytes.
-pub const MAX_BODY_BYTES: usize = 1024 * 1024;
+const MAX_HEAD_BYTES: usize = 16 * 1024;
+const MAX_BODY_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
     Get,
-    Head,
     Post,
-    Put,
-    Patch,
-    Delete,
-    Options,
 }
 
-impl Method {
-    fn parse(text: &str) -> Option<Self> {
-        Some(match text {
-            "GET" => Self::Get,
-            "HEAD" => Self::Head,
-            "POST" => Self::Post,
-            "PUT" => Self::Put,
-            "PATCH" => Self::Patch,
-            "DELETE" => Self::Delete,
-            "OPTIONS" => Self::Options,
-            _ => return None,
-        })
-    }
-}
-
+/// After either error, close the connection. The start of the next request is unknown.
 #[derive(Debug)]
 pub enum RequestError {
     /// The connection failed, timed out or closed partway through a request.
     Io(io::Error),
-    Malformed(&'static str),
-    HeadTooLarge,
-    BodyTooLarge,
-    UnsupportedMethod,
-    UnsupportedTransferEncoding,
-    UnsupportedVersion,
+    /// The request is invalid or unsupported. Answer with this status and reason.
+    Rejected(Status, &'static str),
 }
-
-impl RequestError {
-    /// The status to answer with, or `None` when the connection itself failed.
-    ///
-    /// After any error, close the connection: the position of the next request
-    /// in the stream is no longer known.
-    pub fn status(&self) -> Option<Status> {
-        Some(match self {
-            Self::Io(_) => return None,
-            Self::Malformed(_) => Status::BadRequest,
-            Self::HeadTooLarge => Status::HeadersTooLarge,
-            Self::BodyTooLarge => Status::PayloadTooLarge,
-            Self::UnsupportedMethod | Self::UnsupportedTransferEncoding => Status::NotImplemented,
-            Self::UnsupportedVersion => Status::VersionNotSupported,
-        })
-    }
-}
-
-impl fmt::Display for RequestError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(error) => write!(f, "connection error: {error}"),
-            Self::Malformed(reason) => write!(f, "malformed request: {reason}"),
-            Self::HeadTooLarge => f.write_str("request headers are too large"),
-            Self::BodyTooLarge => f.write_str("request body is too large"),
-            Self::UnsupportedMethod => f.write_str("unsupported method"),
-            Self::UnsupportedTransferEncoding => f.write_str("unsupported transfer encoding"),
-            Self::UnsupportedVersion => f.write_str("unsupported HTTP version"),
-        }
-    }
-}
-
-impl std::error::Error for RequestError {}
 
 impl From<io::Error> for RequestError {
     fn from(error: io::Error) -> Self {
@@ -87,25 +28,28 @@ impl From<io::Error> for RequestError {
     }
 }
 
+fn bad_request(reason: &'static str) -> RequestError {
+    RequestError::Rejected(Status::BadRequest, reason)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
     pub method: Method,
-    /// Percent-decoded path, without the query string. It may contain `..`,
-    /// so check it before using it to open a file.
+    /// Percent-decoded, without the query string. It may contain `..`, so check it before opening a file.
     pub path: String,
-    /// Decoded query parameters, in the order received.
+    /// Decoded query parameters.
     pub query: Vec<(String, String)>,
-    /// Headers in the order received, with lowercase names.
+    /// Header names are lowercase.
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
-    keep_alive: bool,
+    /// Whether the client expects the connection to stay open afterwards.
+    pub keep_alive: bool,
 }
 
 impl Request {
     /// Reads one request and leaves the reader at the start of the next one.
     ///
-    /// Returns `Ok(None)` if the client closed the connection before sending
-    /// anything, which is how a kept-alive connection normally ends.
+    /// Returns `Ok(None)` if the client closed the connection before sending anything.
     pub fn read_from<R: BufRead>(reader: &mut R) -> Result<Option<Self>, RequestError> {
         let mut head_budget = MAX_HEAD_BYTES;
 
@@ -116,30 +60,43 @@ impl Request {
         let (Some(method), Some(target), Some(version), None) =
             (parts.next(), parts.next(), parts.next(), parts.next())
         else {
-            return Err(RequestError::Malformed("invalid request line"));
+            return Err(bad_request("invalid request line"));
         };
         let http_1_1 = match version {
             "HTTP/1.1" => true,
             "HTTP/1.0" => false,
-            _ if version.starts_with("HTTP/") => return Err(RequestError::UnsupportedVersion),
-            _ => return Err(RequestError::Malformed("invalid request line")),
+            _ if version.starts_with("HTTP/") => {
+                return Err(RequestError::Rejected(
+                    Status::VersionNotSupported,
+                    "unsupported HTTP version",
+                ));
+            }
+            _ => return Err(bad_request("invalid request line")),
         };
-        let method = Method::parse(method).ok_or(RequestError::UnsupportedMethod)?;
+        let method = match method {
+            "GET" => Method::Get,
+            "POST" => Method::Post,
+            _ => {
+                return Err(RequestError::Rejected(
+                    Status::NotImplemented,
+                    "unsupported method",
+                ));
+            }
+        };
         let (path, query) = parse_target(target)?;
 
         let headers = read_headers(reader, &mut head_budget)?;
         if http_1_1 && values(&headers, "host").count() != 1 {
-            return Err(RequestError::Malformed("expected exactly one Host header"));
+            return Err(bad_request("expected exactly one Host header"));
         }
 
         let mut body = vec![0; body_length(&headers)?];
         reader.read_exact(&mut body)?;
 
-        let keep_alive = if has_connection_option(&headers, "close") {
-            false
-        } else {
-            http_1_1 || has_connection_option(&headers, "keep-alive")
-        };
+        let keep_alive = http_1_1
+            && !values(&headers, "connection")
+                .flat_map(|value| value.split(','))
+                .any(|option| option.trim().eq_ignore_ascii_case("close"));
 
         Ok(Some(Self {
             method,
@@ -163,11 +120,6 @@ impl Request {
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.as_str())
     }
-
-    /// Whether the client expects the connection to stay open afterwards.
-    pub fn keep_alive(&self) -> bool {
-        self.keep_alive
-    }
 }
 
 /// Reads one line without its ending. `None` means the stream had already ended.
@@ -183,7 +135,10 @@ fn read_line<R: BufRead>(
 
     if line.pop_if(|byte| *byte == b'\n').is_none() {
         return if read == *budget {
-            Err(RequestError::HeadTooLarge)
+            Err(RequestError::Rejected(
+                Status::HeadersTooLarge,
+                "request headers are too large",
+            ))
         } else if read == 0 {
             Ok(None)
         } else {
@@ -194,11 +149,11 @@ fn read_line<R: BufRead>(
     line.pop_if(|byte| *byte == b'\r');
 
     if line.iter().any(|&b| b.is_ascii_control() && b != b'\t') {
-        return Err(RequestError::Malformed("control character in headers"));
+        return Err(bad_request("control character in headers"));
     }
     String::from_utf8(line)
         .map(Some)
-        .map_err(|_| RequestError::Malformed("headers are not valid UTF-8"))
+        .map_err(|_| bad_request("headers are not valid UTF-8"))
 }
 
 fn read_headers<R: BufRead>(
@@ -215,13 +170,13 @@ fn read_headers<R: BufRead>(
         let (name, value) = line
             .split_once(':')
             .filter(|(name, _)| is_token(name))
-            .ok_or(RequestError::Malformed("invalid header"))?;
+            .ok_or(bad_request("invalid header"))?;
         headers.push((name.to_ascii_lowercase(), value.trim().to_string()));
     }
 }
 
 /// Whether `text` is a valid header name (an RFC 9110 token).
-pub(crate) fn is_token(text: &str) -> bool {
+fn is_token(text: &str) -> bool {
     !text.is_empty()
         && text
             .bytes()
@@ -235,17 +190,13 @@ fn values<'a>(headers: &'a [(String, String)], name: &str) -> impl Iterator<Item
         .map(|(_, value)| value.as_str())
 }
 
-fn has_connection_option(headers: &[(String, String)], option: &str) -> bool {
-    values(headers, "connection")
-        .flat_map(|value| value.split(','))
-        .any(|item| item.trim().eq_ignore_ascii_case(option))
-}
-
-/// Rejects any ambiguity about where the body ends, since a wrong guess would
-/// make leftover body bytes look like the next request.
+/// Rejects an unclear length. A wrong one would make leftover body bytes look like the next request.
 fn body_length(headers: &[(String, String)]) -> Result<usize, RequestError> {
     if values(headers, "transfer-encoding").next().is_some() {
-        return Err(RequestError::UnsupportedTransferEncoding);
+        return Err(RequestError::Rejected(
+            Status::NotImplemented,
+            "unsupported transfer encoding",
+        ));
     }
     let mut lengths = values(headers, "content-length");
     let Some(length) = lengths.next() else {
@@ -253,20 +204,21 @@ fn body_length(headers: &[(String, String)]) -> Result<usize, RequestError> {
     };
     if lengths.next().is_some() || length.is_empty() || !length.bytes().all(|b| b.is_ascii_digit())
     {
-        return Err(RequestError::Malformed("invalid Content-Length"));
+        return Err(bad_request("invalid Content-Length"));
     }
-    // Only digits are left, so a parse failure means the number is enormous.
+    // The text is all digits, so parsing fails only when the number overflows.
     match length.parse() {
         Ok(length) if length <= MAX_BODY_BYTES => Ok(length),
-        _ => Err(RequestError::BodyTooLarge),
+        _ => Err(RequestError::Rejected(
+            Status::PayloadTooLarge,
+            "request body is too large",
+        )),
     }
 }
 
-type Target = (String, Vec<(String, String)>);
-
-fn parse_target(target: &str) -> Result<Target, RequestError> {
+fn parse_target(target: &str) -> Result<(String, Vec<(String, String)>), RequestError> {
     if !target.starts_with('/') {
-        return Err(RequestError::Malformed("target must start with '/'"));
+        return Err(bad_request("target must start with '/'"));
     }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let query = query
@@ -274,7 +226,7 @@ fn parse_target(target: &str) -> Result<Target, RequestError> {
         .filter(|pair| !pair.is_empty())
         .map(|pair| {
             let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-            // In a query string, unlike in a path, '+' stands for a space.
+            // '+' means a space in a query string, but not in a path.
             Ok((
                 percent_decode(&key.replace('+', " "))?,
                 percent_decode(&value.replace('+', " "))?,
@@ -285,12 +237,11 @@ fn parse_target(target: &str) -> Result<Target, RequestError> {
 }
 
 fn percent_decode(text: &str) -> Result<String, RequestError> {
-    const INVALID: RequestError = RequestError::Malformed("invalid percent-encoding");
-
+    let invalid = || bad_request("invalid percent-encoding");
     let hex = |byte: Option<u8>| {
         byte.and_then(|b| char::from(b).to_digit(16))
             .map(|digit| digit as u8)
-            .ok_or(INVALID)
+            .ok_or_else(invalid)
     };
     let mut bytes = text.bytes();
     let mut decoded = Vec::with_capacity(text.len());
@@ -301,7 +252,7 @@ fn percent_decode(text: &str) -> Result<String, RequestError> {
             byte
         });
     }
-    String::from_utf8(decoded).map_err(|_| INVALID)
+    String::from_utf8(decoded).map_err(|_| invalid())
 }
 
 #[cfg(test)]
@@ -313,7 +264,10 @@ mod tests {
     }
 
     fn status(raw: &str) -> Option<Status> {
-        read(raw).unwrap_err().status()
+        match read(raw) {
+            Err(RequestError::Rejected(status, _)) => Some(status),
+            _ => None,
+        }
     }
 
     #[test]
@@ -353,16 +307,13 @@ mod tests {
 
     #[test]
     fn keep_alive_follows_version_and_connection_header() {
-        let keep_alive = |raw| read(raw).unwrap().unwrap().keep_alive();
+        let keep_alive = |raw| read(raw).unwrap().unwrap().keep_alive;
 
         assert!(keep_alive("GET / HTTP/1.1\r\nHost: b\r\n\r\n"));
         assert!(!keep_alive(
             "GET / HTTP/1.1\r\nHost: b\r\nConnection: Close\r\n\r\n"
         ));
         assert!(!keep_alive("GET / HTTP/1.0\r\n\r\n"));
-        assert!(keep_alive(
-            "GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"
-        ));
     }
 
     #[test]

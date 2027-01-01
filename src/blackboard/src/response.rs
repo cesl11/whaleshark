@@ -2,13 +2,10 @@
 
 use std::io::{self, Write};
 
-use crate::request::is_token;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
     Ok,
     Created,
-    NoContent,
     BadRequest,
     NotFound,
     MethodNotAllowed,
@@ -20,27 +17,19 @@ pub enum Status {
 }
 
 impl Status {
-    pub fn code(self) -> u16 {
-        self.parts().0
-    }
-
-    pub fn reason(self) -> &'static str {
-        self.parts().1
-    }
-
-    fn parts(self) -> (u16, &'static str) {
+    /// The code and reason, such as `404 Not Found`.
+    pub fn as_str(self) -> &'static str {
         match self {
-            Self::Ok => (200, "OK"),
-            Self::Created => (201, "Created"),
-            Self::NoContent => (204, "No Content"),
-            Self::BadRequest => (400, "Bad Request"),
-            Self::NotFound => (404, "Not Found"),
-            Self::MethodNotAllowed => (405, "Method Not Allowed"),
-            Self::PayloadTooLarge => (413, "Content Too Large"),
-            Self::HeadersTooLarge => (431, "Request Header Fields Too Large"),
-            Self::InternalServerError => (500, "Internal Server Error"),
-            Self::NotImplemented => (501, "Not Implemented"),
-            Self::VersionNotSupported => (505, "HTTP Version Not Supported"),
+            Self::Ok => "200 OK",
+            Self::Created => "201 Created",
+            Self::BadRequest => "400 Bad Request",
+            Self::NotFound => "404 Not Found",
+            Self::MethodNotAllowed => "405 Method Not Allowed",
+            Self::PayloadTooLarge => "413 Content Too Large",
+            Self::HeadersTooLarge => "431 Request Header Fields Too Large",
+            Self::InternalServerError => "500 Internal Server Error",
+            Self::NotImplemented => "501 Not Implemented",
+            Self::VersionNotSupported => "505 HTTP Version Not Supported",
         }
     }
 }
@@ -53,82 +42,48 @@ pub struct Response {
 }
 
 impl Response {
-    /// A response with no headers and an empty body.
-    pub fn new(status: Status) -> Self {
+    pub fn new(status: Status, content_type: &str, body: impl Into<Vec<u8>>) -> Self {
         Self {
             status,
-            headers: Vec::new(),
-            body: Vec::new(),
+            headers: vec![("Content-Type".into(), content_type.into())],
+            body: body.into(),
         }
     }
 
-    pub fn text(status: Status, body: impl Into<String>) -> Self {
-        Self::new(status)
-            .with_header("Content-Type", "text/plain; charset=utf-8")
-            .with_body(body.into())
+    pub fn text(status: Status, body: &str) -> Self {
+        Self::new(status, "text/plain; charset=utf-8", body)
     }
 
     /// Takes a body that is already serialized as JSON.
     pub fn json(status: Status, body: impl Into<Vec<u8>>) -> Self {
-        Self::new(status)
-            .with_header("Content-Type", "application/json")
-            .with_body(body)
+        Self::new(status, "application/json", body)
     }
 
-    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+    pub fn with_header(mut self, name: &str, value: &str) -> Self {
         self.headers.push((name.into(), value.into()));
         self
     }
 
-    pub fn with_body(mut self, body: impl Into<Vec<u8>>) -> Self {
-        self.body = body.into();
-        self
-    }
-
-    /// Writes the whole response. `Content-Length` is added automatically.
+    /// Writes the whole response and adds `Content-Length`.
     ///
-    /// Fails with `InvalidInput`, before writing anything, if a header is
-    /// invalid or sets `Content-Length` itself.
+    /// Returns `InvalidInput` and writes nothing if a header contains a line break.
     pub fn write_to<W: Write>(&self, writer: &mut W) -> io::Result<()> {
-        let mut bytes = self.head()?;
-        if self.status != Status::NoContent {
-            bytes.extend_from_slice(&self.body);
-        }
-        writer.write_all(&bytes)?;
-        writer.flush()
-    }
-
-    /// Writes everything except the body, as the answer to a `HEAD` request.
-    pub fn write_head_to<W: Write>(&self, writer: &mut W) -> io::Result<()> {
-        writer.write_all(&self.head()?)?;
-        writer.flush()
-    }
-
-    fn head(&self) -> io::Result<Vec<u8>> {
-        let mut head = format!(
-            "HTTP/1.1 {} {}\r\n",
-            self.status.code(),
-            self.status.reason()
-        );
+        let mut head = format!("HTTP/1.1 {}\r\n", self.status.as_str());
         for (name, value) in &self.headers {
-            // A line break in a value would let it inject headers of its own.
-            if !is_token(name)
-                || name.eq_ignore_ascii_case("content-length")
-                || value.chars().any(|c| c.is_ascii_control() && c != '\t')
-            {
+            // A line break would add extra headers to the response.
+            if name.contains(['\r', '\n']) || value.contains(['\r', '\n']) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("invalid response header {name:?}"),
+                    "line break in response header",
                 ));
             }
             head.push_str(&format!("{name}: {value}\r\n"));
         }
-        // A 204 response must not carry a Content-Length.
-        if self.status != Status::NoContent {
-            head.push_str(&format!("Content-Length: {}\r\n", self.body.len()));
-        }
-        head.push_str("\r\n");
-        Ok(head.into_bytes())
+        head.push_str(&format!("Content-Length: {}\r\n\r\n", self.body.len()));
+
+        writer.write_all(head.as_bytes())?;
+        writer.write_all(&self.body)?;
+        writer.flush()
     }
 }
 
@@ -136,54 +91,26 @@ impl Response {
 mod tests {
     use super::*;
 
-    fn written(response: &Response) -> String {
-        let mut out = Vec::new();
-        response.write_to(&mut out).unwrap();
-        String::from_utf8(out).unwrap()
-    }
-
     #[test]
     fn writes_status_headers_and_body() {
-        let response = Response::json(Status::Created, r#"{"id":1}"#).with_header("X-Team", "core");
+        let mut out = Vec::new();
+        Response::json(Status::Created, r#"{"team":"é"}"#)
+            .with_header("X-Team", "core")
+            .write_to(&mut out)
+            .unwrap();
 
         assert_eq!(
-            written(&response),
+            String::from_utf8(out).unwrap(),
             "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nX-Team: core\r\n\
-             Content-Length: 8\r\n\r\n{\"id\":1}"
+             Content-Length: 13\r\n\r\n{\"team\":\"é\"}"
         );
     }
 
     #[test]
-    fn content_length_counts_bytes() {
-        assert!(written(&Response::text(Status::Ok, "é")).contains("Content-Length: 2\r\n"));
-        assert!(written(&Response::new(Status::NotFound)).contains("Content-Length: 0\r\n"));
-    }
-
-    #[test]
-    fn no_content_has_neither_body_nor_length() {
-        let response = Response::new(Status::NoContent).with_body("ignored");
-        assert_eq!(written(&response), "HTTP/1.1 204 No Content\r\n\r\n");
-    }
-
-    #[test]
-    fn head_keeps_the_length_but_not_the_body() {
-        let mut out = Vec::new();
-        Response::new(Status::Ok)
-            .with_body("hello")
-            .write_head_to(&mut out)
-            .unwrap();
-        assert_eq!(out, b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n");
-    }
-
-    #[test]
-    fn invalid_headers_write_nothing() {
-        for (name, value) in [
-            ("X-Team", "a\r\nSet-Cookie: b"),
-            ("Bad Name", "x"),
-            ("content-length", "3"),
-        ] {
+    fn a_line_break_in_a_header_writes_nothing() {
+        for (name, value) in [("X-Team", "a\r\nSet-Cookie: b"), ("X\nY", "a")] {
             let mut out = Vec::new();
-            let error = Response::new(Status::Ok)
+            let error = Response::text(Status::Ok, "hi")
                 .with_header(name, value)
                 .write_to(&mut out)
                 .unwrap_err();
